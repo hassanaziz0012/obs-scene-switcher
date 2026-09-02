@@ -1,0 +1,165 @@
+.obs-panel-box {
+    spacing: 6px;
+}
+
+.obs-panel-icon {
+    icon-size: 16px;
+}
+
+.obs-panel-label {
+    font-weight: bold;
+}
+
+.obs-recording-badge {
+    background-color: #e01b24;
+    color: white;
+    border-radius: 9999px;
+    width: 8px;
+    height: 8px;
+    margin-left: 2px;
+}
+
+.obs-menu-header {
+    font-weight: 800;
+    color: #9a9996;
+    padding: 6px 12px;
+}
+
+.obs-recording-section {
+    padding: 6px 12px;
+    spacing: 8px;
+}
+
+.obs-recording-status-box {
+    spacing: 8px;
+    margin-bottom: 6px;
+}
+
+.obs-status-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 9999px;
+    background-color: #77767b;
+}
+
+.obs-status-dot.active {
+    background-color: #e01b24;
+}
+
+.obs-status-dot.paused {
+    background-color: #f6d32d;
+}
+
+.obs-status-text {
+    font-size: 11pt;
+    font-weight: bold;
+}
+
+.obs-controls-button-box {
+    spacing: 12px;
+    padding: 4px 12px;
+}
+
+.obs-controls-menu-item {
+    padding: 4px 0px;
+}
+
+.obs-action-btn {
+    border-radius: 9999px;
+    padding: 8px 18px;
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    background-color: rgba(255, 255, 255, 0.08);
+    transition-duration: 150ms;
+}
+
+.obs-action-btn:hover {
+    background-color: rgba(255, 255, 255, 0.18);
+}
+
+.obs-action-btn:active {
+    background-color: rgba(255, 255, 255, 0.28);
+}
+
+.obs-btn-icon {
+    icon-size: 18px;
+}
+
+/* Record Button (Red Dot) */
+.obs-btn-record {
+    border-color: rgba(255, 107, 107, 0.35);
+    background-color: rgba(255, 107, 107, 0.12);
+}
+
+.obs-btn-record .obs-icon-record {
+    color: #ff6b6b;
+}
+
+.obs-btn-record:hover {
+    background-color: rgba(255, 107, 107, 0.24);
+    border-color: rgba(255, 107, 107, 0.55);
+}
+
+/* Stop Button (Red Square) */
+.obs-btn-stop {
+    border-color: rgba(246, 97, 81, 0.35);
+    background-color: rgba(246, 97, 81, 0.12);
+}
+
+.obs-btn-stop .obs-icon-stop {
+    color: #f66151;
+}
+
+.obs-btn-stop:hover {
+    background-color: rgba(246, 97, 81, 0.24);
+    border-color: rgba(246, 97, 81, 0.55);
+}
+
+/* Pause Button (Amber/Yellow) */
+.obs-btn-pause {
+    border-color: rgba(246, 211, 45, 0.35);
+    background-color: rgba(246, 211, 45, 0.12);
+}
+
+.obs-btn-pause .obs-icon-pause {
+    color: #f6d32d;
+}
+
+.obs-btn-pause:hover {
+    background-color: rgba(246, 211, 45, 0.24);
+    border-color: rgba(246, 211, 45, 0.55);
+}
+
+/* Resume Button (Green Play) */
+.obs-btn-resume {
+    border-color: rgba(87, 227, 137, 0.35);
+    background-color: rgba(87, 227, 137, 0.12);
+}
+
+.obs-btn-resume .obs-icon-pause {
+    color: #57e389;
+}
+
+.obs-btn-resume:hover {
+    background-color: rgba(87, 227, 137, 0.24);
+    border-color: rgba(87, 227, 137, 0.55);
+}
+
+.obs-scene-item {
+    font-weight: normal;
+    border-radius: 6px;
+    margin: 1px 6px;
+    transition-duration: 100ms;
+}
+
+.obs-scene-item.active-scene {
+    font-weight: bold;
+    background-color: rgba(53, 132, 228, 0.22);
+    color: #78aeed;
+    border-left: 3px solid #3584e4;
+}
+
+.obs-scene-item.active-scene:hover {
+    background-color: rgba(53, 132, 228, 0.32);
+    color: #99c1f1;
+}
+
