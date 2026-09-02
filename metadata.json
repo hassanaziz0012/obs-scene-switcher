@@ -1,0 +1,14 @@
+{
+  "name": "OBS Scene Switcher",
+  "description": "Switch OBS scenes and control recording directly from GNOME Shell top panel.",
+  "uuid": "obs-scene-switcher@hassandev.me",
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50"
+  ],
+  "url": "https://github.com/hassandev/obs-scene-switcher"
+}
