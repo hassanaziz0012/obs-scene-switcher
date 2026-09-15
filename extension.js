@@ -32,13 +32,24 @@ class ObsIndicator extends PanelMenu.Button {
         this._isObsRunning = false;
         this._isUpdating = false;
 
+        // Recording duration and timestamp markers (synced with OBS)
+        this._lastObsSeconds = null;
+        this._lastObsSyncTime = null;
+        this._timerId = null;
+        this._timestamps = [];
+
         this._buildUi();
         this._buildMenu();
 
         // Connect menu open signal
         this.menu.connect('open-state-changed', (menu, isOpen) => {
-            if (isOpen && this._isObsRunning) {
-                this.refreshState(true);
+            if (isOpen) {
+                if (this._recordingStatus.active) {
+                    this._updateRecordingUi();
+                }
+                if (this._isObsRunning) {
+                    this.refreshState(true);
+                }
             }
         });
     }
@@ -105,7 +116,7 @@ class ObsIndicator extends PanelMenu.Button {
     }
 
     _buildRecordingSection() {
-        // Status Row
+        // Status Row (shows active time format when recording)
         this._recordingStatusItem = new PopupMenu.PopupMenuItem('Recording: Inactive', {
             reactive: false,
             can_focus: false,
@@ -144,6 +155,7 @@ class ObsIndicator extends PanelMenu.Button {
         });
         this._btnRecord.connect('clicked', () => {
             this.menu.close();
+            this._startTimer();
             this._client.startRecording().then(() => this.refreshState(true));
         });
 
@@ -163,12 +175,10 @@ class ObsIndicator extends PanelMenu.Button {
             visible: false,
         });
         this._btnPauseResume.connect('clicked', () => {
-            this.menu.close();
-            if (this._recordingStatus.paused) {
-                this._client.resumeRecording().then(() => this.refreshState(true));
-            } else {
-                this._client.pauseRecording().then(() => this.refreshState(true));
-            }
+            const action = this._recordingStatus.paused
+                ? this._client.resumeRecording()
+                : this._client.pauseRecording();
+            action.then(() => this.refreshState(true));
         });
 
         // Stop Button (shown when active)
@@ -191,12 +201,171 @@ class ObsIndicator extends PanelMenu.Button {
             this._client.stopRecording().then(() => this.refreshState(true));
         });
 
+        // Mark Timestamp Button (shown when active next to pause/stop)
+        this._btnMark = new St.Button({
+            style_class: 'obs-action-btn obs-btn-mark button',
+            can_focus: true,
+            reactive: true,
+            track_hover: true,
+            accessible_name: 'Mark Timestamp',
+            child: new St.Icon({
+                icon_name: 'bookmark-new-symbolic',
+                icon_size: 18,
+                style_class: 'obs-btn-icon obs-icon-mark',
+            }),
+            visible: false,
+        });
+        this._btnMark.connect('clicked', () => {
+            this._markCurrentTimestamp();
+        });
+
         controlsBox.add_child(this._btnRecord);
         controlsBox.add_child(this._btnPauseResume);
         controlsBox.add_child(this._btnStop);
+        controlsBox.add_child(this._btnMark);
 
         this._controlsMenuItem.add_child(controlsBox);
         this.menu.addMenuItem(this._controlsMenuItem);
+
+        // Marked Timestamps List (shown below buttons)
+        this._markersItem = new PopupMenu.PopupBaseMenuItem({
+            reactive: false,
+            can_focus: false,
+            style_class: 'obs-markers-menu-item',
+        });
+        this._markersLabel = new St.Label({
+            text: '',
+            style_class: 'obs-markers-text',
+        });
+        this._markersItem.add_child(this._markersLabel);
+        this._markersItem.visible = false;
+        this.menu.addMenuItem(this._markersItem);
+    }
+
+    _parseTimecodeToSeconds(timecodeStr) {
+        if (!timecodeStr) return 0;
+        const s = timecodeStr.trim();
+
+        if (s.includes(':')) {
+            const parts = s.split(':');
+            if (parts.length === 3) {
+                return parseInt(parts[0], 10) * 3600 + parseInt(parts[1], 10) * 60 + Math.floor(parseFloat(parts[2]));
+            } else if (parts.length === 2) {
+                return parseInt(parts[0], 10) * 60 + Math.floor(parseFloat(parts[1]));
+            }
+        }
+
+        let totalSec = 0;
+        const d = s.match(/(\d+)\s*d/i);
+        const h = s.match(/(\d+)\s*h/i);
+        const m = s.match(/(\d+)\s*m(?!s)/i);
+        const sec = s.match(/(\d+(?:\.\d+)?)\s*s/i);
+
+        if (d) totalSec += parseInt(d[1], 10) * 86400;
+        if (h) totalSec += parseInt(h[1], 10) * 3600;
+        if (m) totalSec += parseInt(m[1], 10) * 60;
+        if (sec) totalSec += Math.floor(parseFloat(sec[1]));
+
+        if (d || h || m || sec) return totalSec;
+
+        const num = parseFloat(s);
+        return isNaN(num) ? 0 : Math.floor(num);
+    }
+
+    _formatTime(secs) {
+        const h = Math.floor(secs / 3600);
+        const m = Math.floor((secs % 3600) / 60);
+        const s = secs % 60;
+        if (h > 0) {
+            return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+        }
+        return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    }
+
+    _getElapsedSecs() {
+        if (!this._recordingStatus.active || this._lastObsSeconds === null) {
+            return 0;
+        }
+        if (this._recordingStatus.paused) {
+            return this._lastObsSeconds;
+        }
+        const diffUs = Math.max(0, GLib.get_monotonic_time() - this._lastObsSyncTime);
+        return this._lastObsSeconds + Math.floor(diffUs / 1e6);
+    }
+
+    _startTimer() {
+        if (!this._timerId) {
+            this._timerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
+                this._updateRecordingUi();
+                return GLib.SOURCE_CONTINUE;
+            });
+        }
+    }
+
+    async _markCurrentTimestamp() {
+        if (!this._recordingStatus.active) return;
+        try {
+            const status = await this._client.getRecordingStatus();
+            if (status.timecode) {
+                this._lastObsSeconds = this._parseTimecodeToSeconds(status.timecode);
+                this._lastObsSyncTime = GLib.get_monotonic_time();
+            }
+        } catch {}
+
+        const timeStr = this._formatTime(this._getElapsedSecs());
+        this._timestamps.push(timeStr);
+        this._renderMarkers('Marked Timestamps');
+    }
+
+    _renderMarkers(title = 'Marked Timestamps') {
+        if (!this._timestamps.length) {
+            this._markersItem.visible = false;
+            return;
+        }
+        this._markersItem.visible = true;
+        const rows = this._timestamps.map((t, idx) => `  Mistake #${idx + 1}   ${t}`).join('\n');
+        this._markersLabel.text = `${title} (${this._timestamps.length}):\n${rows}`;
+    }
+
+    _onRecordingEnded() {
+        if (this._timerId) {
+            GLib.source_remove(this._timerId);
+            this._timerId = null;
+        }
+        const duration = this._formatTime(this._getElapsedSecs());
+        this._lastObsSeconds = null;
+        this._lastObsSyncTime = null;
+
+        if (this._timestamps.length) {
+            const docsDir = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOCUMENTS)
+                || GLib.build_filenamev([GLib.get_home_dir(), 'Documents']);
+            const pad = (n) => String(n).padStart(2, '0');
+            const now = new Date();
+            const dateStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
+            const fileName = `obs-timestamps-${dateStr}.txt`;
+            const filePath = GLib.build_filenamev([docsDir, fileName]);
+
+            const fileContent = `OBS Recording Timestamps (${duration})\nDate: ${now.toLocaleString()}\n\n` +
+                this._timestamps.map((t, i) => `Mistake #${i + 1}: ${t}`).join('\n') + '\n';
+
+            try {
+                const file = Gio.File.new_for_path(filePath);
+                file.replace_contents(new TextEncoder().encode(fileContent), null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+            } catch (e) {
+                console.warn(`[OBS-Switcher] Failed to save timestamps: ${e.message}`);
+            }
+
+            try {
+                new Gio.Subprocess({
+                    argv: ['notify-send', '-a', 'OBS Scene Switcher', '-i', 'camera-video-symbolic',
+                        `OBS Recording Stopped (${duration})`,
+                        `Saved ${this._timestamps.length} timestamp(s) to Documents/${fileName}\n` + this._timestamps.map((t, i) => `• #${i + 1} at ${t}`).join('\n')],
+                    flags: Gio.SubprocessFlags.NONE,
+                }).init(null);
+            } catch {}
+
+            this._renderMarkers('Last Recording Timestamps');
+        }
     }
 
     setObsRunning(isRunning) {
@@ -208,6 +377,9 @@ class ObsIndicator extends PanelMenu.Button {
             this.refreshState(false);
         } else {
             if (wasRunning) {
+                if (this._recordingStatus.active) {
+                    this._onRecordingEnded();
+                }
                 this._restoreDnd();
             }
             this._recordingStatus = {active: false, paused: false};
@@ -223,30 +395,43 @@ class ObsIndicator extends PanelMenu.Button {
         this._isUpdating = true;
 
         try {
-            // 1. Fetch current scene
+            // 1. Current scene
             const currentScene = await this._client.getCurrentScene();
             if (currentScene) {
                 this._currentScene = currentScene;
                 this._label.text = currentScene;
             }
 
-            // 2. Fetch recording status
+            // 2. Recording status & timer lifecycle
             const recStatus = await this._client.getRecordingStatus();
             const wasActive = this._recordingStatus.active;
             this._recordingStatus = recStatus;
+
+            if (recStatus.timecode) {
+                this._lastObsSeconds = this._parseTimecodeToSeconds(recStatus.timecode);
+                this._lastObsSyncTime = GLib.get_monotonic_time();
+            }
+
             this._handleDndOnRecordingChange(wasActive, recStatus.active);
+
+            if (!wasActive && recStatus.active) {
+                this._timestamps = [];
+                this._markersItem.visible = false;
+                this._startTimer();
+            } else if (wasActive && !recStatus.active) {
+                this._onRecordingEnded();
+            }
+
             this._updateRecordingUi();
 
-            // 3. Fetch scene list if requested or if empty
+            // 3. Scene list
             if (fetchSceneList || this._scenes.length === 0) {
                 const scenes = await this._client.getSceneList();
                 if (scenes && scenes.length > 0) {
                     this._scenes = scenes;
                 }
-                this._updateScenesMenu();
-            } else {
-                this._updateScenesMenu();
             }
+            this._updateScenesMenu();
         } catch (e) {
             console.warn(`[OBS-Switcher] Refresh state error: ${e.message}`);
         } finally {
@@ -255,28 +440,21 @@ class ObsIndicator extends PanelMenu.Button {
     }
 
     _handleDndOnRecordingChange(wasActive, isActive) {
-        if (!this._config.autoDnd) {
-            return;
-        }
-
+        if (!this._config.autoDnd) return;
         try {
             if (!wasActive && isActive) {
-                // Recording started: Turn on Do Not Disturb (hide notification banners)
                 const showBanners = this._notifSettings.get_boolean('show-banners');
                 if (showBanners) {
                     this._dndModifiedByRecording = true;
                     this._notifSettings.set_boolean('show-banners', false);
-                    console.log('[OBS-Switcher] Recording started: Do Not Disturb enabled (show-banners = false)');
                 } else {
-                    // DND was already enabled manually prior to recording
                     this._dndModifiedByRecording = false;
                 }
             } else if (wasActive && !isActive) {
-                // Recording stopped: Restore previous DND state if we modified it
                 this._restoreDnd();
             }
         } catch (e) {
-            console.warn(`[OBS-Switcher] Failed to update Do Not Disturb state: ${e.message}`);
+            console.warn(`[OBS-Switcher] Failed to update Do Not Disturb: ${e.message}`);
         }
     }
 
@@ -284,15 +462,18 @@ class ObsIndicator extends PanelMenu.Button {
         if (this._dndModifiedByRecording) {
             try {
                 this._notifSettings.set_boolean('show-banners', true);
-                console.log('[OBS-Switcher] Recording ended: Do Not Disturb restored (show-banners = true)');
             } catch (e) {
-                console.warn(`[OBS-Switcher] Failed to restore Do Not Disturb state: ${e.message}`);
+                console.warn(`[OBS-Switcher] Failed to restore Do Not Disturb: ${e.message}`);
             }
             this._dndModifiedByRecording = false;
         }
     }
 
     destroy() {
+        if (this._timerId) {
+            GLib.source_remove(this._timerId);
+            this._timerId = null;
+        }
         this._restoreDnd();
         this._notifSettings = null;
         super.destroy();
@@ -300,42 +481,26 @@ class ObsIndicator extends PanelMenu.Button {
 
     _updateRecordingUi() {
         const {active, paused} = this._recordingStatus;
-
-        // Top Panel Badge
         this._recBadge.visible = active;
 
-        // Menu Status Item Text
+        const timeStr = this._formatTime(this._getElapsedSecs());
         if (active) {
-            if (paused) {
-                this._recordingStatusItem.label.text = 'Recording: Paused';
-            } else {
-                this._recordingStatusItem.label.text = 'Recording: Active';
-            }
-        } else {
-            this._recordingStatusItem.label.text = 'Recording: Inactive';
-        }
-
-        // Action Buttons Visibility and Icons
-        if (active) {
+            this._recordingStatusItem.label.text = paused ? `Recording: Paused (${timeStr})` : `Recording: Active (${timeStr})`;
             this._btnRecord.visible = false;
             this._btnStop.visible = true;
             this._btnPauseResume.visible = true;
+            this._btnMark.visible = true;
 
-            if (paused) {
-                this._iconPauseResume.icon_name = 'media-playback-start-symbolic';
-                this._btnPauseResume.accessible_name = 'Resume Recording';
-                this._btnPauseResume.remove_style_class_name('obs-btn-pause');
-                this._btnPauseResume.add_style_class_name('obs-btn-resume');
-            } else {
-                this._iconPauseResume.icon_name = 'media-playback-pause-symbolic';
-                this._btnPauseResume.accessible_name = 'Pause Recording';
-                this._btnPauseResume.remove_style_class_name('obs-btn-resume');
-                this._btnPauseResume.add_style_class_name('obs-btn-pause');
-            }
+            this._iconPauseResume.icon_name = paused ? 'media-playback-start-symbolic' : 'media-playback-pause-symbolic';
+            this._btnPauseResume.accessible_name = paused ? 'Resume Recording' : 'Pause Recording';
+            this._btnPauseResume.remove_style_class_name(paused ? 'obs-btn-pause' : 'obs-btn-resume');
+            this._btnPauseResume.add_style_class_name(paused ? 'obs-btn-resume' : 'obs-btn-pause');
         } else {
+            this._recordingStatusItem.label.text = 'Recording: Inactive';
             this._btnRecord.visible = true;
             this._btnStop.visible = false;
             this._btnPauseResume.visible = false;
+            this._btnMark.visible = false;
         }
     }
 
@@ -398,9 +563,9 @@ export default class ObsSceneSwitcherExtension extends Extension {
             this._checkObsStatus();
         });
 
-        // Periodic heartbeat monitor (every 3 seconds)
+        // Periodic heartbeat monitor (every 1 second for live OBS sync)
         this._checkObsStatus();
-        this._heartbeatId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 3, () => {
+        this._heartbeatId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
             this._checkObsStatus();
             return GLib.SOURCE_CONTINUE;
         });
