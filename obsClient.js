@@ -151,25 +151,31 @@ export class ObsClient {
 
             let active = false;
             let paused = false;
+            let timecode = null;
 
             for (let line of lines) {
-                const trimmed = line.trim().toLowerCase();
-                if (trimmed.startsWith('active:')) {
-                    active = trimmed.includes('true');
-                } else if (trimmed.startsWith('paused:')) {
-                    paused = trimmed.includes('true');
+                const trimmed = line.trim();
+                const lower = trimmed.toLowerCase();
+                if (lower.startsWith('active:')) {
+                    active = lower.includes('true');
+                } else if (lower.startsWith('paused:')) {
+                    paused = lower.includes('true');
+                } else if (lower.startsWith('timecode:')) {
+                    timecode = trimmed.substring('timecode:'.length).trim();
                 }
             }
 
             return {
                 active,
                 paused,
+                timecode,
                 raw: output,
             };
         } catch (e) {
             return {
                 active: false,
                 paused: false,
+                timecode: null,
                 raw: e.message,
             };
         }
