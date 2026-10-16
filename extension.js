@@ -37,6 +37,7 @@ class ObsIndicator extends PanelMenu.Button {
         this._lastObsSyncTime = null;
         this._timerId = null;
         this._timestamps = [];
+        this._recordingStartTime = null;
 
         this._buildUi();
         this._buildMenu();
@@ -155,6 +156,7 @@ class ObsIndicator extends PanelMenu.Button {
         });
         this._btnRecord.connect('clicked', () => {
             this.menu.close();
+            this._recordingStartTime = new Date();
             this._startTimer();
             this._client.startRecording().then(() => this.refreshState(true));
         });
@@ -327,25 +329,122 @@ class ObsIndicator extends PanelMenu.Button {
         this._markersLabel.text = `${title} (${this._timestamps.length}):\n${rows}`;
     }
 
-    _onRecordingEnded() {
+    _findMatchingVideoBasename(dirPath, startTime, stopTime = new Date()) {
+        try {
+            const dir = Gio.File.new_for_path(dirPath);
+            if (!dir.query_exists(null)) return null;
+
+            const enumerator = dir.enumerate_children(
+                'standard::name,standard::type,time::modified',
+                Gio.FileQueryInfoFlags.NONE,
+                null
+            );
+
+            const videoExtensions = new Set(['.mp4', '.mkv', '.mov', '.flv', '.ts', '.m4v', '.webm']);
+            let bestNameMatch = null;
+            let smallestNameDiff = Infinity;
+
+            let recentMtimeMatch = null;
+            let smallestMtimeDiff = Infinity;
+
+            const pad = (n) => String(n).padStart(2, '0');
+            const startPrefix = `${startTime.getFullYear()}-${pad(startTime.getMonth() + 1)}-${pad(startTime.getDate())}`;
+            const startTargetSec = Math.floor(startTime.getTime() / 1000);
+            const stopTargetSec = Math.floor(stopTime.getTime() / 1000);
+
+            let info;
+            while ((info = enumerator.next_file(null)) !== null) {
+                if (info.get_file_type() !== Gio.FileType.REGULAR) continue;
+                const name = info.get_name();
+                const dotIdx = name.lastIndexOf('.');
+                if (dotIdx === -1) continue;
+
+                const ext = name.substring(dotIdx).toLowerCase();
+                if (!videoExtensions.has(ext)) continue;
+
+                const baseName = name.substring(0, dotIdx);
+
+                // 1. Try matching timestamp in filename
+                if (baseName.startsWith(startPrefix)) {
+                    const match = baseName.match(/(\d{4})-(\d{2})-(\d{2})[ _](\d{2})-(\d{2})-(\d{2})/);
+                    if (match) {
+                        const fileDate = new Date(
+                            parseInt(match[1], 10),
+                            parseInt(match[2], 10) - 1,
+                            parseInt(match[3], 10),
+                            parseInt(match[4], 10),
+                            parseInt(match[5], 10),
+                            parseInt(match[6], 10)
+                        );
+                        const fileTimeSec = Math.floor(fileDate.getTime() / 1000);
+                        const diff = Math.abs(fileTimeSec - startTargetSec);
+                        if (diff < smallestNameDiff) {
+                            smallestNameDiff = diff;
+                            bestNameMatch = baseName;
+                        }
+                    }
+                }
+
+                // 2. Track video files modified near stop time (fallback)
+                const mtime = info.get_modification_date_time();
+                if (mtime) {
+                    const mtimeSec = mtime.to_unix();
+                    const mtimeDiff = Math.abs(mtimeSec - stopTargetSec);
+                    if (mtimeDiff < smallestMtimeDiff) {
+                        smallestMtimeDiff = mtimeDiff;
+                        recentMtimeMatch = baseName;
+                    }
+                }
+            }
+
+            if (bestNameMatch && smallestNameDiff <= 60) {
+                return bestNameMatch;
+            }
+
+            if (recentMtimeMatch && smallestMtimeDiff <= 30) {
+                return recentMtimeMatch;
+            }
+        } catch (e) {
+            console.warn(`[OBS-Switcher] Failed to find matching video: ${e.message}`);
+        }
+        return null;
+    }
+
+    async _onRecordingEnded() {
         if (this._timerId) {
             GLib.source_remove(this._timerId);
             this._timerId = null;
         }
         const duration = this._formatTime(this._getElapsedSecs());
+        const stopTime = new Date();
+        const startTime = this._recordingStartTime || new Date(Date.now() - this._getElapsedSecs() * 1000);
+        this._recordingStartTime = null;
         this._lastObsSeconds = null;
         this._lastObsSyncTime = null;
 
         if (this._timestamps.length) {
-            const docsDir = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOCUMENTS)
-                || GLib.build_filenamev([GLib.get_home_dir(), 'Documents']);
-            const pad = (n) => String(n).padStart(2, '0');
-            const now = new Date();
-            const dateStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`;
-            const fileName = `obs-timestamps-${dateStr}.txt`;
-            const filePath = GLib.build_filenamev([docsDir, fileName]);
+            let targetDir = null;
+            try {
+                targetDir = await this._client.getRecordDirectory();
+            } catch {}
 
-            const fileContent = `OBS Recording Timestamps (${duration})\nDate: ${now.toLocaleString()}\n\n` +
+            if (!targetDir || !GLib.file_test(targetDir, GLib.FileTest.IS_DIR)) {
+                targetDir = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_VIDEOS)
+                    || GLib.build_filenamev([GLib.get_home_dir(), 'Videos']);
+            }
+
+            try {
+                GLib.mkdir_with_parents(targetDir, 0o755);
+            } catch {}
+
+            const pad = (n) => String(n).padStart(2, '0');
+            const matchedBasename = this._findMatchingVideoBasename(targetDir, startTime, stopTime);
+            const fallbackBasename = `${startTime.getFullYear()}-${pad(startTime.getMonth() + 1)}-${pad(startTime.getDate())} ${pad(startTime.getHours())}-${pad(startTime.getMinutes())}-${pad(startTime.getSeconds())}`;
+            const baseName = matchedBasename || fallbackBasename;
+            const fileName = `${baseName}.txt`;
+            const filePath = GLib.build_filenamev([targetDir, fileName]);
+
+            const fileContent = `OBS Recording Timestamps (${duration})\nDate: ${startTime.toLocaleString()}\n\n` +
                 this._timestamps.map((t, i) => `Mistake #${i + 1}: ${t}`).join('\n') + '\n';
 
             try {
@@ -355,11 +454,12 @@ class ObsIndicator extends PanelMenu.Button {
                 console.warn(`[OBS-Switcher] Failed to save timestamps: ${e.message}`);
             }
 
+            const targetDirName = GLib.path_get_basename(targetDir);
             try {
                 new Gio.Subprocess({
                     argv: ['notify-send', '-a', 'OBS Scene Switcher', '-i', 'camera-video-symbolic',
                         `OBS Recording Stopped (${duration})`,
-                        `Saved ${this._timestamps.length} timestamp(s) to Documents/${fileName}\n` + this._timestamps.map((t, i) => `• #${i + 1} at ${t}`).join('\n')],
+                        `Saved ${this._timestamps.length} timestamp(s) to ${targetDirName}/${fileName}\n` + this._timestamps.map((t, i) => `• #${i + 1} at ${t}`).join('\n')],
                     flags: Gio.SubprocessFlags.NONE,
                 }).init(null);
             } catch {}
@@ -383,6 +483,7 @@ class ObsIndicator extends PanelMenu.Button {
                 this._restoreDnd();
             }
             this._recordingStatus = {active: false, paused: false};
+            this._recordingStartTime = null;
             this._label.text = 'OBS';
             this._recBadge.visible = false;
         }
@@ -417,9 +518,13 @@ class ObsIndicator extends PanelMenu.Button {
             if (!wasActive && recStatus.active) {
                 this._timestamps = [];
                 this._markersItem.visible = false;
+                const elapsedSecs = this._lastObsSeconds ?? 0;
+                if (!this._recordingStartTime) {
+                    this._recordingStartTime = new Date(Date.now() - elapsedSecs * 1000);
+                }
                 this._startTimer();
             } else if (wasActive && !recStatus.active) {
-                this._onRecordingEnded();
+                await this._onRecordingEnded();
             }
 
             this._updateRecordingUi();
@@ -476,6 +581,7 @@ class ObsIndicator extends PanelMenu.Button {
         }
         this._restoreDnd();
         this._notifSettings = null;
+        this._recordingStartTime = null;
         super.destroy();
     }
 
