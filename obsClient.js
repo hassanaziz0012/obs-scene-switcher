@@ -220,4 +220,23 @@ export class ObsClient {
             return false;
         }
     }
+
+    async getRecordDirectory(cancellable = null) {
+        try {
+            const output = await this._runCommand(['record-directory', 'get'], cancellable);
+            if (!output) return null;
+
+            const lines = output.split(/\r?\n/);
+            for (let line of lines) {
+                line = line.trim();
+                if (line.toLowerCase().startsWith('current record directory:')) {
+                    return line.substring('current record directory:'.length).trim();
+                }
+            }
+            return null;
+        } catch (e) {
+            console.warn(`[OBS-Switcher] Failed to get record directory: ${e.message}`);
+            return null;
+        }
+    }
 }
