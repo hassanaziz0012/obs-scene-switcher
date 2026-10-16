@@ -12,6 +12,9 @@ import Shell from 'gi://Shell';
 import {ConfigManager} from './config.js';
 import {ObsClient} from './obsClient.js';
 
+// Desktop IDs OBS registers under (native/Flatpak, and older builds)
+const OBS_APP_IDS = ['com.obsproject.Studio.desktop', 'obs.desktop'];
+
 class ObsIndicator extends PanelMenu.Button {
     static {
         GObject.registerClass(this);
@@ -664,35 +667,51 @@ export default class ObsSceneSwitcherExtension extends Extension {
         // Initially hide indicator until we confirm OBS is running
         this._indicator.visible = false;
 
-        // Monitor app-state changes (OBS launched or closed)
-        this._appStateChangedId = this._appSys.connect('app-state-changed', () => {
-            this._checkObsStatus();
+        // Event-driven detection: only check when OBS itself is launched or closed
+        this._appStateChangedId = this._appSys.connect('app-state-changed', (appSys, app) => {
+            if (OBS_APP_IDS.includes(app.get_id())) {
+                this._checkObsStatus();
+            }
         });
 
-        // Periodic heartbeat monitor (every 1 second for live OBS sync)
+        // Initial check in case OBS is already running
         this._checkObsStatus();
-        this._heartbeatId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
-            this._checkObsStatus();
-            return GLib.SOURCE_CONTINUE;
-        });
     }
 
     async _checkObsStatus() {
         try {
             const isRunning = await this._obsClient.isObsRunning();
-            if (this._indicator) {
-                this._indicator.setObsRunning(isRunning);
+            if (!this._indicator) return;
+            this._indicator.setObsRunning(isRunning);
+
+            // Live sync heartbeat (every 1 second) only runs while OBS is up
+            if (isRunning) {
+                this._startHeartbeat();
+            } else {
+                this._stopHeartbeat();
             }
         } catch (e) {
             console.warn(`[OBS-Switcher] Heartbeat check failed: ${e.message}`);
         }
     }
 
-    disable() {
+    _startHeartbeat() {
+        if (this._heartbeatId) return;
+        this._heartbeatId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
+            this._checkObsStatus();
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    _stopHeartbeat() {
         if (this._heartbeatId) {
             GLib.source_remove(this._heartbeatId);
             this._heartbeatId = null;
         }
+    }
+
+    disable() {
+        this._stopHeartbeat();
 
         if (this._appStateChangedId && this._appSys) {
             this._appSys.disconnect(this._appStateChangedId);
