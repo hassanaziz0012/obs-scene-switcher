@@ -10,6 +10,7 @@ import Shell from 'gi://Shell';
 
 import {ConfigManager} from './config.js';
 import {ObsClient} from './obsClient.js';
+import {CallRecorder} from './callRecorder.js';
 
 // Desktop IDs OBS registers under (native/Flatpak, and older builds)
 const OBS_APP_IDS = ['com.obsproject.Studio.desktop', 'obs.desktop'];
@@ -45,10 +46,15 @@ class ObsIndicator extends PanelMenu.Button {
 
         this._buildUi();
         this._buildMenu();
+        this._calls = new CallRecorder(extension.path, () => this._updateCallUi());
+        this._updateCallUi();
+        this._loadPresets();
 
         // Connect menu open signal
         this.menu.connect('open-state-changed', (menu, isOpen) => {
             if (isOpen) {
+                this._loadPresets();
+                this._updateCallUi();
                 if (this._recordingStatus.active) {
                     this._updateRecordingUi();
                 }
@@ -94,10 +100,17 @@ class ObsIndicator extends PanelMenu.Button {
     _buildMenu() {
         this.menu.removeAll();
 
+        this._buildCallSection();
+
+        // Everything in here needs OBS to be open
+        this._obsSection = new PopupMenu.PopupMenuSection();
+        this.menu.addMenuItem(this._obsSection);
+        this._obsSection.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
         // 1. Header & Recording Controls Section
         this._buildRecordingSection();
 
-        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this._obsSection.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         // 2. Scenes Section
         const scenesHeader = new PopupMenu.PopupMenuItem('SCENES', {
@@ -105,10 +118,10 @@ class ObsIndicator extends PanelMenu.Button {
             can_focus: false,
             style_class: 'obs-menu-header',
         });
-        this.menu.addMenuItem(scenesHeader);
+        this._obsSection.addMenuItem(scenesHeader);
 
         this._scenesSection = new PopupMenu.PopupMenuSection();
-        this.menu.addMenuItem(this._scenesSection);
+        this._obsSection.addMenuItem(this._scenesSection);
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
@@ -127,6 +140,151 @@ class ObsIndicator extends PanelMenu.Button {
         this.menu.addMenuItem(reloadItem);
     }
 
+    _buildCallSection() {
+        // One "record" item per preset, shown when no call is being recorded
+        this._callStartSection = new PopupMenu.PopupMenuSection();
+        this.menu.addMenuItem(this._callStartSection);
+
+        this._callStatusItem = new PopupMenu.PopupMenuItem('', {
+            reactive: false,
+            can_focus: false,
+            style_class: 'obs-recording-status-item',
+        });
+        this.menu.addMenuItem(this._callStatusItem);
+
+        this._callStopItem = new PopupMenu.PopupImageMenuItem('Stop and Transcribe', 'media-playback-stop-symbolic');
+        this._callStopItem.connect('activate', () => this._stopCall());
+        this.menu.addMenuItem(this._callStopItem);
+
+        this._callProcessingItem = new PopupMenu.PopupMenuItem('', {
+            reactive: false,
+            can_focus: false,
+            style_class: 'obs-recording-status-item',
+        });
+        this.menu.addMenuItem(this._callProcessingItem);
+
+        this._callRetryItem = new PopupMenu.PopupImageMenuItem('Retry Last Call', 'view-refresh-symbolic');
+        this._callRetryItem.connect('activate', () => {
+            this._calls.retry(this._calls.state.last.folder).catch(() => {});
+        });
+        this.menu.addMenuItem(this._callRetryItem);
+
+        this._callOpenItem = new PopupMenu.PopupImageMenuItem('Open Last Call', 'folder-open-symbolic');
+        this._callOpenItem.connect('activate', () => {
+            const uri = Gio.File.new_for_path(this._calls.state.last.folder).get_uri();
+            Gio.AppInfo.launch_default_for_uri(uri, global.create_app_launch_context(0, -1));
+        });
+        this.menu.addMenuItem(this._callOpenItem);
+
+        this._callPromptItem = new PopupMenu.PopupImageMenuItem('Copy Notes Prompt', 'edit-copy-symbolic');
+        this._callPromptItem.connect('activate', () => {
+            try {
+                const [, data] = this._lastCallFile('notes-prompt.md').load_contents(null);
+                St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, new TextDecoder().decode(data));
+            } catch (e) {
+                Main.notifyError('Could not copy the prompt', e.message);
+            }
+        });
+        this.menu.addMenuItem(this._callPromptItem);
+    }
+
+    _lastCallFile(name) {
+        return Gio.File.new_for_path(GLib.build_filenamev([this._calls.state.last.folder, name]));
+    }
+
+    async _loadPresets() {
+        try {
+            const presets = await this._calls.loadPresets();
+            this._callStartSection.removeAll();
+            for (const preset of presets) {
+                const title = presets.length > 1 || preset !== 'Calls' ? `Record ${preset} Call` : 'Record Call';
+                const item = new PopupMenu.PopupImageMenuItem(title, 'call-start-symbolic');
+                item.connect('activate', () => this._startCall(preset));
+                this._callStartSection.addMenuItem(item);
+            }
+        } catch (e) {
+            if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+                console.warn(`[OBS-Switcher] Could not load call presets: ${e.message}`);
+        }
+    }
+
+    async _startCall(preset) {
+        try {
+            await this._calls.start(preset);
+        } catch (e) {
+            this._callFailed('The call is not being recorded', e);
+        }
+    }
+
+    async _stopCall() {
+        try {
+            await this._calls.stop();
+        } catch (e) {
+            this._callFailed('Could not stop the call recording', e);
+        }
+    }
+
+    _callFailed(title, e) {
+        if (!e.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
+            Main.notifyError(title, e.message);
+    }
+
+    _updateCallUi() {
+        // Runs once from the CallRecorder constructor, before this._calls is set
+        if (!this._calls)
+            return;
+        const {phase, call, processing, last} = this._calls.state;
+        const {recording, busy} = this._calls;
+        const active = recording || busy;
+
+        if (recording && !this._callTimerId) {
+            this._callTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
+                this._updateCallUi();
+                return GLib.SOURCE_CONTINUE;
+            });
+        } else if (!recording && this._callTimerId) {
+            GLib.source_remove(this._callTimerId);
+            this._callTimerId = null;
+        }
+
+        this._callStartSection.actor.visible = !active;
+        this._callStatusItem.visible = active;
+        this._callStopItem.visible = recording;
+        if (active) {
+            const time = this._formatTime(this._calls.elapsed);
+            const title = recording ? `Recording call (${time})`
+                : phase === 'starting' ? 'Starting call recording…' : 'Saving call…';
+            this._callStatusItem.label.text = [title, ...recording ? call.warnings : []].join('\n');
+        }
+
+        this._callProcessingItem.visible = processing.length > 0;
+        if (processing.length)
+            this._callProcessingItem.label.text = `Transcribing ${processing.map(j => j.name).join(', ')}…`;
+
+        const haveLast = !active && !processing.length && last !== null &&
+            GLib.file_test(last.folder, GLib.FileTest.IS_DIR);
+        this._callRetryItem.visible = haveLast && !last.ok;
+        this._callOpenItem.visible = haveLast;
+        this._callPromptItem.visible = haveLast && this._lastCallFile('notes-prompt.md').query_exists(null);
+        this._updatePanel();
+    }
+
+    // The panel button stays visible while OBS is closed, so a call can be started
+    _updatePanel() {
+        const {recording, busy, state} = this._calls;
+        const inCall = recording || busy;
+        this._icon.icon_name = inCall ? 'call-start-symbolic' : 'camera-video-symbolic';
+        this._obsSection.actor.visible = this._isObsRunning && !inCall;
+        this._label.visible = this._isObsRunning || inCall;
+        if (recording)
+            this._label.text = this._formatTime(this._calls.elapsed) + (state.call.warnings.length ? ' ⚠' : '');
+        else if (busy)
+            this._label.text = 'Call';
+        else
+            this._label.text = this._currentScene ?? 'OBS';
+        this._recBadge.visible = recording || this._recordingStatus.active;
+    }
+
     _buildRecordingSection() {
         // Status Row (shows active time format when recording)
         this._recordingStatusItem = new PopupMenu.PopupMenuItem('Recording: Inactive', {
@@ -134,7 +292,7 @@ class ObsIndicator extends PanelMenu.Button {
             can_focus: false,
             style_class: 'obs-recording-status-item',
         });
-        this.menu.addMenuItem(this._recordingStatusItem);
+        this._obsSection.addMenuItem(this._recordingStatusItem);
 
         // Control Actions Box
         this._controlsMenuItem = new PopupMenu.PopupBaseMenuItem({
@@ -211,6 +369,10 @@ class ObsIndicator extends PanelMenu.Button {
         });
         this._btnStop.connect('clicked', () => {
             this.menu.close();
+            if (this._calls.recording) {
+                this._stopCall();
+                return;
+            }
             this._client.stopRecording().then(() => this.refreshState(true));
         });
 
@@ -238,7 +400,7 @@ class ObsIndicator extends PanelMenu.Button {
         controlsBox.add_child(this._btnMark);
 
         this._controlsMenuItem.add_child(controlsBox);
-        this.menu.addMenuItem(this._controlsMenuItem);
+        this._obsSection.addMenuItem(this._controlsMenuItem);
 
         // Marked Timestamps List (shown below buttons)
         this._markersItem = new PopupMenu.PopupBaseMenuItem({
@@ -252,7 +414,7 @@ class ObsIndicator extends PanelMenu.Button {
         });
         this._markersItem.add_child(this._markersLabel);
         this._markersItem.visible = false;
-        this.menu.addMenuItem(this._markersItem);
+        this._obsSection.addMenuItem(this._markersItem);
     }
 
     _parseTimecodeToSeconds(timecodeStr) {
@@ -482,7 +644,6 @@ class ObsIndicator extends PanelMenu.Button {
     setObsRunning(isRunning) {
         const wasRunning = this._isObsRunning;
         this._isObsRunning = isRunning;
-        this.visible = isRunning;
 
         if (isRunning) {
             this.refreshState(false);
@@ -495,9 +656,12 @@ class ObsIndicator extends PanelMenu.Button {
             }
             this._recordingStatus = {active: false, paused: false};
             this._recordingStartTime = null;
-            this._label.text = 'OBS';
-            this._recBadge.visible = false;
+            this._currentScene = null;
+            // OBS closed or crashed in the middle of a call: save what there is
+            if (wasRunning && this._calls.recording)
+                this._stopCall();
         }
+        this._updatePanel();
     }
 
     async refreshState(fetchSceneList = false) {
@@ -511,7 +675,7 @@ class ObsIndicator extends PanelMenu.Button {
             const currentScene = await this._client.getCurrentScene();
             if (currentScene) {
                 this._currentScene = currentScene;
-                this._label.text = currentScene;
+                this._updatePanel();
             }
 
             // 2. Recording status & timer lifecycle
@@ -586,6 +750,11 @@ class ObsIndicator extends PanelMenu.Button {
     }
 
     destroy() {
+        if (this._callTimerId) {
+            GLib.source_remove(this._callTimerId);
+            this._callTimerId = null;
+        }
+        this._calls.destroy();
         if (this._timerId) {
             GLib.source_remove(this._timerId);
             this._timerId = null;
@@ -598,7 +767,7 @@ class ObsIndicator extends PanelMenu.Button {
 
     _updateRecordingUi() {
         const {active, paused} = this._recordingStatus;
-        this._recBadge.visible = active;
+        this._updatePanel();
 
         const timeStr = this._formatTime(this._getElapsedSecs());
         if (active) {
@@ -675,9 +844,6 @@ export default class ObsSceneSwitcher {
 
         this._obsClient = this._indicator._client;
         this._appSys = Shell.AppSystem.get_default();
-
-        // Initially hide indicator until we confirm OBS is running
-        this._indicator.visible = false;
 
         // Event-driven detection: only check when OBS itself is launched or closed
         this._appStateChangedId = this._appSys.connect('app-state-changed', (appSys, app) => {
