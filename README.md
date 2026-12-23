@@ -14,8 +14,9 @@ A lightweight and elegant GNOME Shell (45+) extension to switch OBS Studio scene
   - Automatically enables GNOME's Do Not Disturb mode when recording starts to hide private OS notifications and banners.
   - Automatically restores your previous notification state when recording stops, OBS closes, or the extension disables.
 - **Smart OBS Lifecycle Visibility**:
-  - Automatically hidden when OBS Studio is closed.
-  - Automatically activates and displays in the top bar when OBS Studio launches.
+  - OBS controls appear when OBS Studio launches and hide when it closes.
+  - The panel button itself stays, so you can start a call recording while OBS is closed.
+- **Call Recording**: One click records a call from any app, then transcribes it. See [Call recording](#call-recording).
 - **Non-Blocking Asynchronous Operations**: Uses GNOME's `Gio.Subprocess` so the top panel and desktop never freeze or stutter.
 
 ## Requirements
@@ -40,6 +41,75 @@ WS_ADDRESS=localhost:4455
 WS_PASSWORD=your_obs_websocket_password
 AUTO_DND=true # (Optional, default: true) Automatically turn on Do Not Disturb while recording
 ```
+
+## Call recording
+
+Records the screen, your microphone and the computer's sound output, so it works with Google Meet, Zoom, Slack, Discord or anything else. OBS opens by itself, records with its own `Calls` profile, and goes back to how it was afterwards. Your other profiles and scenes are not changed.
+
+Click **Record Call**, and later **Stop and Transcribe**. Each call gets a folder:
+
+| File | What it is |
+|---|---|
+| `recording.mkv` | Video with three audio tracks: mixed, me, them |
+| `transcript.md` | Who said what and when, labelled Me / Them |
+| `transcript.json` | The same, as data |
+| `frames/` | Screenshots taken when the screen changed, named by time |
+| `notes-prompt.md` | A prompt that has Claude write notes. **Copy Notes Prompt** copies it. |
+| `meta.json` | Start time, duration and settings |
+
+The speaker labels come from the separate audio tracks. Wear headphones, or your microphone also picks up the others.
+
+**Setup**, once per computer, with OBS closed:
+
+```bash
+./recorder/callrec setup
+```
+
+GNOME asks which screen to share on the first recording. Tick the box to remember it.
+
+This needs `ffmpeg`, `obs-cmd`, and a transcription command. The default is `phantom edit transcribe-cloud`, which **uploads the call audio to Groq**. Only the parts with speech are sent.
+
+### Presets
+
+A preset says where a project's calls go and what to do with them. Put a `callrec.json` in the project and register it:
+
+```bash
+callrec add ~/path/to/project
+```
+
+```json
+{
+  "name": "Acme",
+  "output_dir": "calls",
+  "vocabulary": "vocabulary.txt",
+  "documents": ["handbook.md"],
+  "instructions": "notes-instructions.md",
+  "after_command": ["./file-call.sh", "{folder}"],
+  "transcribe_command": ["my-tool", "{audio}", "-o", "{srt}"],
+  "screenshots": {"min_gap": 6, "limit": 60}
+}
+```
+
+Every setting is optional, and paths are relative to the file. Without a preset, calls go to `~/Videos/Calls`.
+
+- `vocabulary`: names the transcript may misspell, one per line. They go into the notes prompt.
+- `documents`: files Claude should read along with the call.
+- `instructions`: what to ask for in the notes.
+- `after_command`: runs in the project folder when a call is ready.
+- `transcribe_command`: must write an SRT file to `{srt}`. A word-by-word one next to it, ending in `-1word.srt`, makes times more exact.
+
+### Command line
+
+```bash
+callrec start "team sync"   # --preset NAME to pick a preset
+callrec stop
+callrec status              # time and audio levels
+callrec process <folder>    # redo the transcript and screenshots
+```
+
+If transcription fails, the recording is kept. Use **Retry Last Call** or `callrec process`. The log is `~/.local/state/obs-scene-switcher/calls.log`.
+
+Tests: `python3 -m unittest discover tests`
 
 ## Installation
 

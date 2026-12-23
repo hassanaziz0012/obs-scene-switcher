@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+"""callrec: record a call with OBS, then turn it into a transcript and screenshots."""
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import media
+import obs
+
+# GNOME Shell's PATH does not include this, and it is where phantom lives.
+os.environ["PATH"] = f"{os.environ.get('PATH', '/usr/bin')}:{Path.home() / '.local/bin'}"
+
+HOME = Path.home()
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "obs-scene-switcher/calls.json"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "obs-scene-switcher"
+STATE = STATE_DIR / "calls.json"
+LOG = STATE_DIR / "calls.log"
+
+DEFAULTS = {
+    "name": "Calls",
+    "output_dir": str(HOME / "Videos/Calls"),
+    "transcribe_command": ["phantom", "edit", "transcribe-cloud", "{audio}", "--output", "{srt}"],
+    "vocabulary": None,     # text file, one name or term per line
+    "documents": [],        # files Claude should read next to the call
+    "instructions": None,   # text file that replaces the default list of notes to ask for
+    "after_command": None,  # run when a call is ready; {folder} is the call folder
+    "screenshots": {},      # min_gap (seconds), limit, threshold (0 to 1)
+}
+
+INSTRUCTIONS = """- decisions made
+- tasks for me, with who asked and any deadline
+- terms or systems I may not know, explained
+- anything that contradicts the reference documents or answers a question they leave open
+- follow-up questions to ask"""
+
+
+class CallError(Exception):
+    pass
+
+
+# --- presets --------------------------------------------------------------
+
+def preset_files():
+    try:
+        return json.loads(CONFIG.read_text()).get("presets", [])
+    except FileNotFoundError:
+        return []
+    except ValueError as e:
+        raise CallError(f"{CONFIG} is not valid JSON: {e}")
+
+
+def load_preset(path):
+    path = Path(path).expanduser()
+    try:
+        data = json.loads(path.read_text())
+    except OSError:
+        raise CallError(f"Cannot read the preset {path}")
+    except ValueError as e:
+        raise CallError(f"{path} is not valid JSON: {e}")
+    unknown = set(data) - set(DEFAULTS)
+    if unknown:
+        raise CallError(f"{path} has unknown settings: {', '.join(sorted(unknown))}")
+    preset = {**DEFAULTS, "name": path.parent.name, **data, "directory": str(path.parent.resolve())}
+    # Paths in a preset are relative to the preset file.
+    here = lambda p: str((path.parent / Path(p).expanduser()).resolve())
+    preset["output_dir"] = here(preset["output_dir"])
+    for key in ("vocabulary", "instructions"):
+        if preset[key]:
+            preset[key] = here(preset[key])
+    preset["documents"] = [here(p) for p in preset["documents"]]
+    return preset
+
+
+def presets():
+    return [load_preset(p) for p in preset_files()] or [dict(DEFAULTS)]
+
+
+def find_preset(name):
+    available = presets()
+    if not name:
+        return available[0]
+    for preset in available:
+        if preset["name"].lower() == name.lower():
+            return preset
+    raise CallError(f"No preset called {name}. Available: {', '.join(p['name'] for p in available)}")
+
+
+# --- state, shared with the extension --------------------------------------
+
+@contextlib.contextmanager
+def lock(name, wait=True):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(STATE_DIR / f"{name}.lock", "w") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            raise CallError("callrec is still starting or stopping a call. Try again in a moment.")
+        yield
+
+
+def read_state():
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return {"phase": "idle", "call": None, "processing": [], "last": None}
+
+
+def update_state(change):
+    with lock("state"):
+        state = read_state()
+        change(state)
+        state["processing"] = [j for j in state["processing"] if alive(j["pid"])]
+        media.write(STATE, json.dumps(state, indent=2))
+        return state
+
+
+def alive(pid):
+    try:
+        return b"callrec" in Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+
+
+def log(message):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LOG, "a") as handle:
+        handle.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {message}\n")
+
+
+def notify(title, body="", urgent=False):
+    """Urgent ones get through Do Not Disturb, which is on while recording."""
+    with contextlib.suppress(OSError):
+        subprocess.run(["notify-send", "-a", "Call Recorder", "-i", "call-start-symbolic",
+                        "-u", "critical" if urgent else "normal", title, body], timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def background(*args):
+    """Run another callrec command on its own, at low priority."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LOG, "a") as handle:
+        return subprocess.Popen(["nice", "-n", "15", sys.executable, str(Path(__file__).resolve()), *args],
+                                stdin=subprocess.DEVNULL, stdout=handle, stderr=handle, start_new_session=True).pid
+
+
+# --- recording ------------------------------------------------------------
+
+def is_recording(state):
+    if state["phase"] not in ("starting", "recording") or not obs.pid():
+        return False
+    try:
+        return obs.recording()
+    except obs.ObsError:
+        return True  # OBS is busy; assume the safe answer
+
+
+def start(args):
+    preset = find_preset(args.preset)
+    with lock("command", wait=False):
+        state = read_state()
+        if is_recording(state):
+            raise CallError(f"Already recording {state['call']['name']}.")
+        if state["call"]:
+            # Left over from a crash. Save what it recorded before starting a new one.
+            with contextlib.suppress(CallError):
+                spawn_processing(finish_call(state))
+
+        obs.socket_config()
+        obs.install()
+        was_running = obs.pid() is not None
+        if was_running:
+            if obs.recording():
+                raise CallError("OBS is already recording something else. Stop that first.")
+            if obs.streaming():
+                raise CallError("OBS is streaming. Stop that first.")
+            before = obs.current("profile"), obs.current("scene-collection")
+        else:
+            before = obs.saved_selection()
+        if obs.NAME in before:  # left selected by a crash
+            before = other_selection()
+
+        now = datetime.now()
+        title = args.name or "call"
+        slug = re.sub(r"[^\w]+", "-", title.lower()).strip("-")[:60] or "call"
+        folder = Path(preset["output_dir"]) / f"{now:%Y-%m-%d-%H%M}-{slug}"
+        for n in range(2, 100):
+            if not folder.exists():
+                break
+            folder = folder.with_name(f"{now:%Y-%m-%d-%H%M}-{slug}-{n}")
+        folder.mkdir(parents=True)
+
+        call = {"name": title, "folder": str(folder), "started": now.isoformat(timespec="seconds"),
+                "preset": preset, "obs_was_running": was_running, "obs_before": before, "warnings": []}
+        update_state(lambda s: s.update(phase="starting", call=call, pid=os.getpid()))
+        try:
+            if was_running:
+                obs.select(obs.NAME, obs.NAME)
+            else:
+                obs.launch(obs.NAME, obs.NAME)
+                obs.select(obs.NAME, obs.NAME)
+            call["obs_pid"] = obs.pid()
+            obs.cmd("record-directory", "set", str(folder))
+            obs.cmd("recording", "start")
+            if not obs.wait_for(obs.recording, 10):
+                raise obs.ObsError("OBS did not start recording. Its log says why (Help > Log Files).")
+        except Exception:
+            with contextlib.suppress(obs.ObsError):
+                restore_obs(call)
+            update_state(lambda s: s.update(phase="idle", call=None))
+            with contextlib.suppress(OSError):
+                folder.rmdir()
+            raise
+        call["started"] = datetime.now().isoformat(timespec="seconds")
+        save_meta(call)
+        update_state(lambda s: s.update(phase="recording", call=call))
+    background("_watch", str(folder))
+    notify("Recording the call", f"{title} → {folder.parent.name}/{folder.name}", urgent=False)
+    print(f"Recording {title} to {folder}")
+    free = shutil.disk_usage(folder).free / 1e9
+    if free < 5:
+        notify("Little disk space left", f"{free:.1f} GB free", urgent=True)
+        print(f"Warning: only {free:.1f} GB of disk space is free.")
+
+
+def other_selection():
+    profiles = [p.name for p in (obs.OBS_DIR / "basic/profiles").iterdir() if p.name != obs.NAME]
+    scenes = [p.stem for p in (obs.OBS_DIR / "basic/scenes").glob("*.json") if p.stem != obs.NAME]
+    return (sorted(profiles) or [obs.NAME])[0], (sorted(scenes) or [obs.NAME])[0]
+
+
+def restore_obs(call):
+    """Leave OBS as it was: same profile and scenes, and closed if callrec opened it."""
+    profile, collection = call["obs_before"]
+    # A different OBS process means it was reopened by hand, so it is not ours to close.
+    reopened = call.get("obs_pid") not in (None, obs.pid())
+    if obs.pid() and (call["obs_was_running"] or reopened):
+        obs.select(profile, collection)
+        return
+    if not obs.quit_obs():
+        raise obs.ObsError("OBS did not close. Close it yourself.")
+    obs.save_selection(profile, collection)
+
+
+def save_meta(call, **extra):
+    path = Path(call["folder"]) / "meta.json"
+    old = json.loads(path.read_text()) if path.exists() else {}
+    media.write(path, json.dumps({**old, "name": call["name"], "started": call["started"],
+                                  "preset": call["preset"], **extra}, indent=2))
+
+
+def finish_call(state):
+    """Tidy up after a recording has stopped, and return its folder if it holds a video."""
+    call = state["call"]
+    folder = Path(call["folder"])
+    target = folder / "recording.mkv"
+    problem = None
+    try:
+        restore_obs(call)
+    except obs.ObsError as e:
+        problem = str(e)
+    if not target.exists():
+        files = sorted(folder.glob("*.mkv"), key=lambda p: p.stat().st_size)
+        if files:
+            files[-1].rename(target)
+    update_state(lambda s: s.update(phase="idle", call=None))
+    if problem:
+        notify("OBS was not restored", problem, urgent=True)
+        print(f"Warning: {problem}")
+    if not target.exists():
+        raise CallError(f"OBS left no recording in {folder}")
+    return folder
+
+
+def stop(args):
+    with lock("command", wait=False):
+        state = read_state()
+        if not state["call"]:
+            raise CallError("No call is being recorded.")
+        update_state(lambda s: s.update(phase="stopping", pid=os.getpid()))
+        try:
+            if obs.pid() and obs.recording():
+                obs.cmd("recording", "stop")
+                if not obs.wait_for(lambda: not obs.recording(), 20):
+                    raise obs.ObsError("OBS did not stop recording. Stop it in OBS, then run callrec stop again.")
+        except obs.ObsError:
+            update_state(lambda s: s.update(phase="recording"))
+            raise
+        folder = finish_call(state)
+    spawn_processing(folder)
+    print(f"Stopped. Processing {folder} in the background.")
+
+
+# --- processing -----------------------------------------------------------
+
+def spawn_processing(folder):
+    pid = background("process", str(folder))
+    name = json.loads((folder / "meta.json").read_text())["name"]
+    update_state(lambda s: s["processing"].append({"folder": str(folder), "name": name, "pid": pid}))
+
+
+def process(args):
+    folder = Path(args.folder).expanduser().resolve()
+    video = folder / "recording.mkv"
+    if not video.exists():
+        raise CallError(f"There is no recording.mkv in {folder}")
+    state = read_state()
+    if any(j["folder"] == str(folder) and j["pid"] != os.getpid() and alive(j["pid"]) for j in state["processing"]):
+        raise CallError("This call is already being processed.")
+    if state["call"] and state["call"]["folder"] == str(folder):
+        raise CallError("This call is still being recorded.")
+    meta_file = folder / "meta.json"
+    meta = json.loads(meta_file.read_text()) if meta_file.exists() else {}
+    call = {"name": meta.get("name", folder.name), "folder": str(folder), "preset": meta.get("preset", find_preset(None)),
+            "started": meta.get("started", datetime.fromtimestamp(video.stat().st_mtime).isoformat(timespec="seconds"))}
+    preset = call["preset"]
+    if not any(j["pid"] == os.getpid() for j in state["processing"]):
+        update_state(lambda s: s["processing"].append({"folder": str(folder), "name": call["name"], "pid": os.getpid()}))
+
+    began, errors, frames, lines = time.monotonic(), [], None, None
+    length = 0.0
+    try:
+        length = media.duration(video)
+        frames = media.screenshots(video, folder, **preset["screenshots"])
+    except Exception as e:
+        errors.append(f"Screenshots failed: {e}")
+    try:
+        started = f"{datetime.fromisoformat(call['started']):%A %d %B %Y, %H:%M}"
+        lines = media.transcribe(video, folder, preset["transcribe_command"], call["name"], started)
+    except Exception as e:
+        errors.append(f"Transcription failed: {e}")
+    save_meta(call, duration_seconds=round(length, 1), transcript_lines=lines, screenshots=frames,
+              processing_seconds=round(time.monotonic() - began, 1), errors=errors)
+    if lines is not None:
+        media.write(folder / "notes-prompt.md", notes_prompt(call))
+    if preset["after_command"] and not errors:
+        try:
+            media.run([a.replace("{folder}", str(folder)) for a in preset["after_command"]],
+                      timeout=900, cwd=preset.get("directory"))
+        except Exception as e:
+            errors.append(f"after_command failed: {e}")
+
+    last = {"folder": str(folder), "name": call["name"], "ok": not errors, "message": "; ".join(errors)}
+    def done(s):
+        s["processing"] = [j for j in s["processing"] if j["pid"] != os.getpid()]
+        s["last"] = last
+    update_state(done)
+    if errors:
+        for e in errors:
+            log(f"{folder.name}: {e}")
+        notify("The call was saved, but not fully processed", "\n".join(errors), urgent=True)
+        raise CallError("; ".join(errors) + f"\nThe recording is safe. Retry with: callrec process '{folder}'")
+    notify("Call ready", f"{call['name']}: transcript and {frames} screenshots")
+    print(f"Done in {time.monotonic() - began:.0f}s: {folder}\n")
+    if not args.quiet:
+        print((folder / "notes-prompt.md").read_text())
+
+
+def notes_prompt(call):
+    preset, folder = call["preset"], Path(call["folder"])
+    read = [f"- `{folder / 'transcript.md'}`: what was said. \"Me\" is me, \"Them\" is everyone else.",
+            f"- `{folder / 'frames'}/`: screenshots, named by their time in the recording (HH-MM-SS)"]
+    read += [f"- `{d}`" for d in preset["documents"]]
+    wanted = Path(preset["instructions"]).read_text().strip() if preset["instructions"] else INSTRUCTIONS
+    vocabulary = ""
+    if preset["vocabulary"] and Path(preset["vocabulary"]).exists():
+        terms = [l.strip() for l in Path(preset["vocabulary"]).read_text().splitlines()
+                 if l.strip() and not l.startswith("#")]
+        vocabulary = ("\nThe transcript is machine-made and may misspell these names and terms: "
+                      + ", ".join(terms) + ".\n")
+    return f"""Write notes for my {preset['name']} call "{call['name']}" on {call['started'][:16].replace('T', ' ')}.
+
+Read these first:
+{chr(10).join(read)}
+{vocabulary}
+Give me:
+{wanted}
+
+Cite the timestamp for every item. If the transcript is unclear, say so instead of guessing.
+Save the notes as `{folder / 'notes.md'}`.
+"""
+
+
+# --- watching a call ------------------------------------------------------
+
+def level(device, seconds):
+    """Loudest moment in dB on a PipeWire device, or None if it cannot be read."""
+    try:
+        out = subprocess.run(["ffmpeg", "-hide_banner", "-f", "pulse", "-i", device, "-t", str(seconds),
+                              "-af", "volumedetect", "-f", "null", "-"], capture_output=True, text=True,
+                             timeout=seconds + 10).stderr
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    found = re.search(r"max_volume: (\S+) dB", out)
+    return float(found.group(1)) if found else None
+
+
+def heard(value):
+    return value is not None and value > -60
+
+
+def muted():
+    out = subprocess.run(["pactl", "get-source-mute", "@DEFAULT_SOURCE@"], capture_output=True, text=True).stdout
+    return "yes" in out.lower()
+
+
+WARNINGS = {
+    "screen": ("Pick a screen to share", "OBS is waiting for you to choose a screen. Audio is already recording."),
+    "frozen": ("The screen is no longer being recorded",
+               "Screen sharing was stopped. Audio is still recording. For the picture, stop and start a new recording."),
+    "mic": ("Your microphone is silent", "It may be muted, or the wrong one may be selected."),
+    "call": ("No call audio yet", "That is fine if nobody has spoken. Otherwise check the sound output."),
+}
+
+
+def watch(args):
+    """Runs beside a recording. Checks the sound until both sides were heard, and the screen until the end."""
+    missing = {"screen", "mic", "call"}
+    warned = set()
+    lost = 0
+    began = time.monotonic()
+    while True:
+        state = read_state()
+        if state["phase"] != "recording" or state["call"]["folder"] != args.folder:
+            return
+        if "screen" in missing:
+            if obs.screen_ready():
+                missing.discard("screen")
+        else:
+            lost = 0 if obs.screen_live() else lost + 1
+        if "mic" in missing and not muted() and heard(level("@DEFAULT_SOURCE@", 3)):
+            missing.discard("mic")
+        if "call" in missing and heard(level("@DEFAULT_MONITOR@", 3)):
+            missing.discard("call")
+
+        elapsed = time.monotonic() - began
+        due = [key for key, delay in (("screen", 0), ("mic", 15), ("call", 40)) if key in missing and elapsed > delay]
+        if lost >= 2:
+            due.append("frozen")
+        for key in due:
+            if key not in warned:
+                warned.add(key)
+                notify(*WARNINGS[key], urgent=True)
+        titles = [WARNINGS[key][0] for key in due]
+        if titles != state["call"]["warnings"]:
+            def change(s, titles=titles):
+                if s["phase"] == "recording" and s["call"]["folder"] == args.folder:
+                    s["call"]["warnings"] = titles
+            update_state(change)
+        time.sleep(5)
+
+
+def status(args):
+    state = read_state()
+    if args.json:
+        print(json.dumps(state, indent=2))
+        return
+    if state["call"]:
+        call = state["call"]
+        live = is_recording(state)
+        elapsed = (datetime.now() - datetime.fromisoformat(call["started"])).total_seconds()
+        print(f"{'Recording' if live else 'Interrupted (run callrec stop to save it)'}: {call['name']}, "
+              f"{media.clock(elapsed)}")
+        print(f"Folder: {call['folder']}")
+        if live:
+            show = lambda v: "unreadable" if v is None else f"{v:.0f} dB" + ("" if heard(v) else " (silent)")
+            print(f"Microphone: {show(level('@DEFAULT_SOURCE@', 1))}{' (muted)' if muted() else ''}")
+            print(f"Call audio: {show(level('@DEFAULT_MONITOR@', 1))}")
+        for warning in call["warnings"]:
+            print(f"Warning: {warning}")
+    else:
+        print("Not recording.")
+    for job in state["processing"]:
+        if alive(job["pid"]):
+            print(f"Processing: {job['name']}")
+    if state["last"]:
+        print(f"Last call: {state['last']['folder']}{'' if state['last']['ok'] else ' (' + state['last']['message'] + ')'}")
+
+
+# --- setup ----------------------------------------------------------------
+
+def setup(args):
+    print("Added the Calls profile and scenes to OBS." if obs.install() else "OBS already has the Calls profile.")
+    link = HOME / ".local/bin/callrec"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if link.is_symlink():
+        link.unlink()
+    if link.exists():
+        raise CallError(f"{link} exists and is not a link; leaving it alone.")
+    link.symlink_to(Path(__file__).resolve())
+    print(f"Linked {link}")
+
+
+def add(args):
+    path = Path(args.path).expanduser().resolve()
+    if path.is_dir():
+        path = path / "callrec.json"
+    preset = load_preset(path)
+    files = [f for f in preset_files() if f != str(path)]
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    media.write(CONFIG, json.dumps({"presets": [str(path), *files]}, indent=2))
+    # The extension watches the state file, so this makes the menu list the preset.
+    update_state(lambda s: None)
+    print(f"Added {preset['name']}. Calls go to {preset['output_dir']}")
+
+
+def list_presets(args):
+    if args.json:
+        print(json.dumps([p["name"] for p in presets()]))
+        return
+    for p in presets():
+        print(f"{p['name']}: {p['output_dir']}")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="callrec", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True, metavar="command")
+    def command(name, function, help=None):
+        p = commands.add_parser(name, help=help) if help else commands.add_parser(name)
+        p.set_defaults(run=function)
+        return p
+    p = command("start", start, "start recording a call")
+    p.add_argument("name", nargs="?", help="what the call is about")
+    p.add_argument("--preset", "-p", help="which preset to use (default: the first)")
+    command("stop", stop, "stop, then process the call in the background")
+    p = command("status", status, "show whether a call is being recorded, and the audio levels")
+    p.add_argument("--json", action="store_true")
+    p = command("process", process, "redo the transcript and screenshots of a call")
+    p.add_argument("folder")
+    p.add_argument("--quiet", action="store_true", help="do not print the notes prompt")
+    command("setup", setup, "add the Calls profile to OBS and link callrec into ~/.local/bin")
+    p = command("add", add, "add a project's callrec.json as the default preset")
+    p.add_argument("path")
+    p = command("presets", list_presets, "list the presets")
+    p.add_argument("--json", action="store_true")
+    command("_watch", watch).add_argument("folder")
+    args = parser.parse_args()
+    try:
+        args.run(args)
+    except (CallError, obs.ObsError, media.MediaError) as e:
+        print(e, file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
