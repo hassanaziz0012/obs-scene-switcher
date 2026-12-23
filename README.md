@@ -59,6 +59,17 @@ gnome-extensions enable obs-scene-switcher@hassandev.me
 
 > **Note**: On Wayland sessions, restart your session (log out and log back in) after first installing the extension so GNOME Shell discovers it.
 
+## Updating without logging out
+
+`extension.js` is only a loader. The real code is in `src/`, and each reload imports a fresh copy of it, so changes apply straight away:
+
+```bash
+./reload.sh          # load the code now on disk
+./reload.sh --pull   # git pull first
+```
+
+**Reload Extension** in the menu does the same. Only changes to `extension.js` or `metadata.json` still need a logout, because GNOME Shell never re-reads those. That applies to extensions installed from extensions.gnome.org too.
+
 ## License
 
 MIT
