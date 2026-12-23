@@ -71,7 +71,7 @@ def load_preset(path):
     unknown = set(data) - set(DEFAULTS)
     if unknown:
         raise CallError(f"{path} has unknown settings: {', '.join(sorted(unknown))}")
-    preset = {**DEFAULTS, "name": path.parent.name, **data}
+    preset = {**DEFAULTS, "name": path.parent.name, **data, "directory": str(path.parent.resolve())}
     # Paths in a preset are relative to the preset file.
     here = lambda p: str((path.parent / Path(p).expanduser()).resolve())
     preset["output_dir"] = here(preset["output_dir"])
@@ -345,7 +345,8 @@ def process(args):
         media.write(folder / "notes-prompt.md", notes_prompt(call))
     if preset["after_command"] and not errors:
         try:
-            media.run([a.replace("{folder}", str(folder)) for a in preset["after_command"]], timeout=900)
+            media.run([a.replace("{folder}", str(folder)) for a in preset["after_command"]],
+                      timeout=900, cwd=preset.get("directory"))
         except Exception as e:
             errors.append(f"after_command failed: {e}")
 

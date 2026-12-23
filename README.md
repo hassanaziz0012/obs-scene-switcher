@@ -95,7 +95,7 @@ Every setting is optional, and paths are relative to the file. Without a preset,
 - `vocabulary`: names the transcript may misspell, one per line. They go into the notes prompt.
 - `documents`: files Claude should read along with the call.
 - `instructions`: what to ask for in the notes.
-- `after_command`: runs when a call is ready.
+- `after_command`: runs in the project folder when a call is ready.
 - `transcribe_command`: must write an SRT file to `{srt}`. A word-by-word one next to it, ending in `-1word.srt`, makes times more exact.
 
 ### Command line

@@ -4,7 +4,7 @@
 
 **OBS Scene Switcher** is a desktop companion application that lives right in your computer's top toolbar. It gives you instant, one-click control over OBS Studio — the popular screen recording and live streaming software — without ever having to switch windows, open a separate control panel, or navigate through menus.
 
-Once installed, a small, always-visible element appears in your top bar whenever OBS is running, showing you which scene is currently active and letting you switch scenes, start or stop recording, pause and resume, and even mark important moments — all from a single click.
+Once installed, a small element sits in your top bar. While OBS is running it is showing you which scene is currently active and letting you switch scenes, start or stop recording, pause and resume, and even mark important moments — all from a single click.
 
 This document describes every capability of the software from a user's perspective. It is written for non-technical audiences and can be used for presentations, product documentation, and landing page copy.
 
@@ -129,7 +129,7 @@ This document describes every capability of the software from a user's perspecti
 
 **Key details:**
 - **Auto-appearance:** The scene switcher icon and scene name appear in the top bar as soon as OBS is detected as running.
-- **Auto-hiding:** When OBS is closed, the extension completely hides itself from the top bar.
+- **Auto-hiding:** When OBS is closed, its controls disappear. Only a small button stays, so you can start a call recording.
 - **Live synchronization:** If you start, stop, pause, or switch scenes from within OBS itself, the extension mirrors those changes in real time — and vice versa.
 - **Robust detection:** Uses background monitoring to detect OBS launches and closures within a second, even if triggered from another workspace or application.
 - **Graceful handling:** If OBS crashes or disconnects, the extension cleans up its state, restores notification settings, and returns to a standby mode until OBS is available again.
