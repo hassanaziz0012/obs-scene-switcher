@@ -414,37 +414,50 @@ def muted():
     return "yes" in out.lower()
 
 
+WARNINGS = {
+    "screen": ("Pick a screen to share", "OBS is waiting for you to choose a screen. Audio is already recording."),
+    "frozen": ("The screen is no longer being recorded",
+               "Screen sharing was stopped. Audio is still recording. For the picture, stop and start a new recording."),
+    "mic": ("Your microphone is silent", "It may be muted, or the wrong one may be selected."),
+    "call": ("No call audio yet", "That is fine if nobody has spoken. Otherwise check the sound output."),
+}
+
+
 def watch(args):
-    """Warn once about each problem in the first minutes, and clear it when it goes away."""
-    missing = {"screen": True, "mic": True, "call": True}
-    text = {
-        "screen": ("Pick a screen to share", "OBS is waiting for you to choose a screen. Audio is already recording."),
-        "mic": ("Your microphone is silent", "It may be muted, or the wrong one may be selected."),
-        "call": ("No call audio yet", "That is fine if nobody has spoken. Otherwise check the sound output."),
-    }
+    """Runs beside a recording. Checks the sound until both sides were heard, and the screen until the end."""
+    missing = {"screen", "mic", "call"}
     warned = set()
+    lost = 0
     began = time.monotonic()
-    while any(missing.values()) and time.monotonic() - began < 600:
+    while True:
         state = read_state()
         if state["phase"] != "recording" or state["call"]["folder"] != args.folder:
             return
-        if missing["screen"]:
-            missing["screen"] = not obs.screen_ready()
-        if missing["mic"]:
-            missing["mic"] = muted() or not heard(level("@DEFAULT_SOURCE@", 3))
-        if missing["call"]:
-            missing["call"] = not heard(level("@DEFAULT_MONITOR@", 3))
+        if "screen" in missing:
+            if obs.screen_ready():
+                missing.discard("screen")
+        else:
+            lost = 0 if obs.screen_live() else lost + 1
+        if "mic" in missing and not muted() and heard(level("@DEFAULT_SOURCE@", 3)):
+            missing.discard("mic")
+        if "call" in missing and heard(level("@DEFAULT_MONITOR@", 3)):
+            missing.discard("call")
+
         elapsed = time.monotonic() - began
-        due = [k for k, v in missing.items() if v and (k == "screen" or elapsed > (15 if k == "mic" else 40))]
+        due = [key for key, delay in (("screen", 0), ("mic", 15), ("call", 40)) if key in missing and elapsed > delay]
+        if lost >= 2:
+            due.append("frozen")
         for key in due:
             if key not in warned:
                 warned.add(key)
-                notify(*text[key], urgent=True)
-        def change(s):
-            if s["phase"] == "recording" and s["call"]["folder"] == args.folder:
-                s["call"]["warnings"] = [text[k][0] for k in due]
-        update_state(change)
-        time.sleep(2)
+                notify(*WARNINGS[key], urgent=True)
+        titles = [WARNINGS[key][0] for key in due]
+        if titles != state["call"]["warnings"]:
+            def change(s, titles=titles):
+                if s["phase"] == "recording" and s["call"]["folder"] == args.folder:
+                    s["call"]["warnings"] = titles
+            update_state(change)
+        time.sleep(5)
 
 
 def status(args):

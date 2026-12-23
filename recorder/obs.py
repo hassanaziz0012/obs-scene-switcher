@@ -169,6 +169,20 @@ def screen_ready():
         target.unlink(missing_ok=True)
 
 
+def screen_live():
+    """False once screen sharing has ended. OBS does not notice; it keeps recording the last picture."""
+    try:
+        nodes = json.loads(subprocess.run(["pw-dump"], capture_output=True, text=True, timeout=10).stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return True  # cannot tell, so do not raise a false alarm
+    for node in nodes:
+        info = node.get("info") or {}
+        props = info.get("props") or {}
+        if props.get("node.name") == "obs" and props.get("media.class") == "Stream/Input/Video":
+            return info.get("state") == "running"
+    return False
+
+
 # --- one-time setup -------------------------------------------------------
 
 def _encoder():
