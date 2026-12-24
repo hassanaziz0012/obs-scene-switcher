@@ -27,6 +27,22 @@ class Speech(unittest.TestCase):
         self.assertAlmostEqual(placed[0]["start"], 10.5)
         self.assertAlmostEqual(placed[1]["start"], 100.4)
 
+    def test_words_that_start_in_the_silence_between_pieces_are_kept(self):
+        # Pieces: 0-2 s came from 10 s, 4-9 s came from 100 s. The line starts at 3.5 s, in the
+        # silence, and its words cannot be matched up one to one.
+        pieces = [(0.0, 10.0, 2.0), (4.0, 100.0, 5.0)]
+        placed = media.place([(3.5, 8.0, "We found out later.")], [(3.5, 8.0, "We")], pieces)
+        self.assertEqual([p["text"] for p in placed], ["We found out later."])
+        self.assertAlmostEqual(placed[0]["start"], 100.0)
+        self.assertAlmostEqual(placed[0]["end"], 104.0)
+
+    def test_no_word_is_ever_lost(self):
+        pieces = [(0.0, 10.0, 2.0), (4.0, 100.0, 2.0)]
+        words = [(2.3, 2.6, "one"), (2.7, 2.9, "two"), (3.4, 3.6, "three"), (6.5, 6.8, "four")]
+        placed = media.place([(2.3, 6.8, "one two three four")], words, pieces)
+        self.assertEqual(" ".join(p["text"] for p in placed), "one two three four")
+        self.assertTrue(all(p["end"] > p["start"] for p in placed))
+
     def test_echo_of_the_others_is_dropped(self):
         them = [{"start": 10, "end": 14, "text": "Please send me the numbers by Friday."}]
         me = [{"start": 10.2, "end": 14.1, "text": "please send me the numbers by friday"},
