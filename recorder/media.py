@@ -115,10 +115,25 @@ def cut_speech(wav, intervals, target):
     return pieces
 
 
-def to_call_time(t, pieces):
+def nearest_piece(t, pieces):
+    """The piece that holds t. A time in the silence between two pieces goes to the closer one."""
     i = max(0, bisect.bisect_right([p[0] for p in pieces], t + 0.001) - 1)
+    if i + 1 < len(pieces) and pieces[i + 1][0] - t < t - (pieces[i][0] + pieces[i][2]):
+        i += 1
+    return i
+
+
+def to_call_time(t, pieces):
+    i = nearest_piece(t, pieces)
     start, original, length = pieces[i]
     return original + min(max(t - start, 0.0), length), i
+
+
+def longest_overlap(a, b, pieces):
+    """The piece that shares the most time with a to b."""
+    first, last = nearest_piece(a, pieces), nearest_piece(b, pieces)
+    return max(range(first, last + 1),
+               key=lambda i: min(b, pieces[i][0] + pieces[i][2]) - max(a, pieces[i][0]))
 
 
 def parse_srt(path):
@@ -160,11 +175,14 @@ def place(segments, words, pieces):
                 clamp = lambda t: original + min(max(t - at, 0.0), length)
                 result.append({"start": clamp(g["first"]), "end": clamp(g["last"]), "text": " ".join(g["words"])})
         else:
-            start, i = to_call_time(a, pieces)
-            end = pieces[i][1] + min(max(b - pieces[i][0], 0.0), pieces[i][2])
-            result.append({"start": start, "end": max(end, start), "text": text})
-    # Words invented in the silence between pieces end up with no length.
-    return [line for line in result if line["end"] - line["start"] > 0.05]
+            at, original, length = pieces[longest_overlap(a, b, pieces)]
+            clamp = lambda t: original + min(max(t - at, 0.0), length)
+            result.append({"start": clamp(a), "end": clamp(b), "text": text})
+    # Whisper's times drift, so real words can land just outside their piece and end up with
+    # no length. Never drop them for that: it loses whole sentences.
+    for line in result:
+        line["end"] = max(line["end"], line["start"] + 0.1)
+    return result
 
 
 def transcribe_track(video, stream, work, command):
