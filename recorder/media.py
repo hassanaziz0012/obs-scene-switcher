@@ -13,6 +13,8 @@ WINDOW = 0.1  # seconds per loudness reading
 # Silence put between pieces of speech in the audio that gets transcribed. Below about
 # 1.5 s, Whisper runs neighbouring pieces together and its word times drift by seconds.
 GAP = 2.0
+# The transcriber gets speech only, so this many seconds of it without a word means words were lost.
+LONGEST_UNTRANSCRIBED = 120.0
 
 
 class MediaError(Exception):
@@ -150,6 +152,17 @@ def parse_srt(path):
     return entries
 
 
+def untranscribed(segments, pieces, longest=LONGEST_UNTRANSCRIBED):
+    """Stretches of the call, as (start, end), whose speech has no text at all."""
+    total = pieces[-1][0] + pieces[-1][2]
+    gaps, done = [], 0.0
+    for a, b in [*sorted((s[0], s[1]) for s in segments), (total, total)]:
+        if a - done > longest:
+            gaps.append((to_call_time(done, pieces)[0], to_call_time(a, pieces)[0]))
+        done = max(done, b)
+    return gaps
+
+
 def place(segments, words, pieces):
     """Move transcript times back to call time.
 
@@ -196,7 +209,7 @@ def transcribe_track(video, stream, work, command):
     probe.unlink()
     if not intervals:
         wav.unlink()
-        return []
+        return [], []
     pieces = cut_speech(wav, intervals, flac)
     wav.unlink()
     srt = work / f"track{stream}.srt"
@@ -208,7 +221,9 @@ def transcribe_track(video, stream, work, command):
         raise MediaError(f"{command[0]} is not installed")
     if not srt.exists():
         raise MediaError(f"{command[0]} finished but wrote no transcript")
-    return place(parse_srt(srt), parse_srt(srt.with_name(srt.stem + "-1word.srt")), pieces)
+    segments = parse_srt(srt)
+    lines = place(segments, parse_srt(srt.with_name(srt.stem + "-1word.srt")), pieces)
+    return lines, untranscribed(segments, pieces)
 
 
 def _plain(text):
@@ -255,10 +270,12 @@ def transcribe(video, folder, command, title, started):
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir()
     try:
-        me = transcribe_track(video, 1, work, command)
-        them = transcribe_track(video, 2, work, command)
+        me, my_gaps = transcribe_track(video, 1, work, command)
+        them, their_gaps = transcribe_track(video, 2, work, command)
     finally:
         shutil.rmtree(work, ignore_errors=True)
+    warnings = [f"The transcript may be missing speech: nothing for \"{speaker}\" from {clock(a)} to {clock(b)}."
+                for speaker, gaps in (("Me", my_gaps), ("Them", their_gaps)) for a, b in gaps]
     lines = merge(me, them)
     for line in lines:
         line["start"], line["end"] = round(line["start"], 2), round(line["end"], 2)
@@ -266,8 +283,9 @@ def transcribe(video, folder, command, title, started):
     body = "\n\n".join(f"**[{clock(p['start'])}] {p['speaker']}:** {p['text']}" for p in paragraphs(lines))
     write(folder / "transcript.md",
           f"# {title}\n\n{started}. Times are positions in the recording. The text is machine-made, so names and "
-          f"numbers can be wrong.\n\n{body or 'No speech was found in this recording.'}\n")
-    return len(lines)
+          f"numbers can be wrong.\n\n{''.join(f'**Warning:** {w}' + chr(10) * 2 for w in warnings)}"
+          f"{body or 'No speech was found in this recording.'}\n")
+    return len(lines), warnings
 
 
 def write(path, text):
