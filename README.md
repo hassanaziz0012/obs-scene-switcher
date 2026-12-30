@@ -107,6 +107,8 @@ callrec status              # time and audio levels
 callrec process <folder>    # redo the transcript and screenshots
 ```
 
+If more than two minutes of speech come back without any text, you are told which part, and `transcript.md` says so at the top.
+
 If transcription fails, the recording is kept. Use **Retry Last Call** or `callrec process`. The log is `~/.local/state/obs-scene-switcher/calls.log`.
 
 Tests: `python3 -m unittest discover tests`

@@ -336,7 +336,8 @@ def process(args):
         errors.append(f"Screenshots failed: {e}")
     try:
         started = f"{datetime.fromisoformat(call['started']):%A %d %B %Y, %H:%M}"
-        lines = media.transcribe(video, folder, preset["transcribe_command"], call["name"], started)
+        lines, warnings = media.transcribe(video, folder, preset["transcribe_command"], call["name"], started)
+        errors += warnings
     except Exception as e:
         errors.append(f"Transcription failed: {e}")
     save_meta(call, duration_seconds=round(length, 1), transcript_lines=lines, screenshots=frames,

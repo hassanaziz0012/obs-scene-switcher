@@ -43,6 +43,17 @@ class Speech(unittest.TestCase):
         self.assertEqual(" ".join(p["text"] for p in placed), "one two three four")
         self.assertTrue(all(p["end"] > p["start"] for p in placed))
 
+    def test_speech_without_any_text_is_reported(self):
+        # 600 s of speech taken from 1000 s into the call; the text stops after 200 s of it.
+        pieces = [(0.0, 1000.0, 600.0)]
+        self.assertEqual(media.untranscribed([(0, 100, "a"), (105, 200, "b")], pieces), [(1200.0, 1600.0)])
+        self.assertEqual(media.untranscribed([(300, 600, "a")], pieces), [(1000.0, 1300.0)])
+        self.assertEqual(media.untranscribed([], pieces), [(1000.0, 1600.0)])
+
+    def test_short_pauses_in_the_text_are_fine(self):
+        segments = [(start, start + 10, "a") for start in range(0, 600, 100)]
+        self.assertEqual(media.untranscribed(segments, [(0.0, 0.0, 600.0)]), [])
+
     def test_echo_of_the_others_is_dropped(self):
         them = [{"start": 10, "end": 14, "text": "Please send me the numbers by Friday."}]
         me = [{"start": 10.2, "end": 14.1, "text": "please send me the numbers by friday"},
