@@ -17,6 +17,7 @@ A lightweight and elegant GNOME Shell (45+) extension to switch OBS Studio scene
   - OBS controls appear when OBS Studio launches and hide when it closes.
   - The panel button itself stays, so you can start a call recording while OBS is closed.
 - **Call Recording**: One click records a call from any app, then transcribes it. See [Call recording](#call-recording).
+- **Google Meet reminder**: Opening a meeting in Chrome while nothing is being recorded shows a notification with a record button. See [Meet reminder](#meet-reminder).
 - **Non-Blocking Asynchronous Operations**: Uses GNOME's `Gio.Subprocess` so the top panel and desktop never freeze or stutter.
 
 ## Requirements
@@ -40,7 +41,16 @@ Place your WebSocket connection details in `.env` in this directory:
 WS_ADDRESS=localhost:4455
 WS_PASSWORD=your_obs_websocket_password
 AUTO_DND=true # (Optional, default: true) Automatically turn on Do Not Disturb while recording
+MEET_REMINDER=true # (Optional, default: true) Remind you to record when a Google Meet opens
 ```
+
+## Meet reminder
+
+When a Chrome window shows a Google Meet meeting (the waiting screen or the call itself) and nothing is being recorded, a notification says so and stays until you dismiss it, even if another extension times out your other notifications. **It never records on its own**: only its **Record** button does.
+
+It reminds once per meeting. The same meeting counts as new again after 30 minutes out of sight. There is no Chrome extension to install: it reads window titles, so a meeting opened in a background tab is noticed when you switch to it.
+
+Turn it off with `MEET_REMINDER=false` in `.env`, then reload.
 
 ## Call recording
 
@@ -111,7 +121,7 @@ If more than two minutes of speech come back without any text, you are told whic
 
 If transcription fails, the recording is kept. Use **Retry Last Call** or `callrec process`. The log is `~/.local/state/obs-scene-switcher/calls.log`.
 
-Tests: `python3 -m unittest discover tests`
+Tests: `python3 -m unittest discover tests` and `gjs -m tests/test_meet.js`
 
 ## Installation
 

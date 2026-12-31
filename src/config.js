@@ -7,6 +7,7 @@ export class ConfigManager {
         this._address = 'localhost:4455';
         this._password = '';
         this._autoDnd = true;
+        this._meetReminder = true;
     }
 
     load() {
@@ -66,6 +67,8 @@ export class ConfigManager {
                 this._password = value;
             } else if (key === 'AUTO_DND') {
                 this._autoDnd = value.toLowerCase() !== 'false' && value !== '0';
+            } else if (key === 'MEET_REMINDER') {
+                this._meetReminder = value.toLowerCase() !== 'false' && value !== '0';
             }
         }
     }
@@ -80,6 +83,10 @@ export class ConfigManager {
 
     get autoDnd() {
         return this._autoDnd !== false;
+    }
+
+    get meetReminder() {
+        return this._meetReminder;
     }
 
     getWebSocketUrl() {

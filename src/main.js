@@ -11,6 +11,7 @@ import Shell from 'gi://Shell';
 import {ConfigManager} from './config.js';
 import {ObsClient} from './obsClient.js';
 import {CallRecorder} from './callRecorder.js';
+import {MeetReminder} from './meetReminder.js';
 
 // Desktop IDs OBS registers under (native/Flatpak, and older builds)
 const OBS_APP_IDS = ['com.obsproject.Studio.desktop', 'obs.desktop'];
@@ -49,6 +50,13 @@ class ObsIndicator extends PanelMenu.Button {
         this._calls = new CallRecorder(extension.path, () => this._updateCallUi());
         this._updateCallUi();
         this._loadPresets();
+
+        this._config.load();
+        this._meet = this._config.meetReminder ? new MeetReminder({
+            isRecording: () => this._calls.recording || this._calls.busy || this._recordingStatus.active,
+            presets: () => this._calls.presets.length ? this._calls.presets : ['Calls'],
+            record: preset => this._startCall(preset),
+        }) : null;
 
         // Connect menu open signal
         this.menu.connect('open-state-changed', (menu, isOpen) => {
@@ -236,6 +244,8 @@ class ObsIndicator extends PanelMenu.Button {
         const {phase, call, processing, last} = this._calls.state;
         const {recording, busy} = this._calls;
         const active = recording || busy;
+        if (active)
+            this._meet?.dismiss();
 
         if (recording && !this._callTimerId) {
             this._callTimerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
@@ -682,6 +692,8 @@ class ObsIndicator extends PanelMenu.Button {
             const recStatus = await this._client.getRecordingStatus();
             const wasActive = this._recordingStatus.active;
             this._recordingStatus = recStatus;
+            if (recStatus.active)
+                this._meet?.dismiss();
 
             if (recStatus.timecode) {
                 this._lastObsSeconds = this._parseTimecodeToSeconds(recStatus.timecode);
@@ -754,6 +766,8 @@ class ObsIndicator extends PanelMenu.Button {
             GLib.source_remove(this._callTimerId);
             this._callTimerId = null;
         }
+        this._meet?.destroy();
+        this._meet = null;
         this._calls.destroy();
         if (this._timerId) {
             GLib.source_remove(this._timerId);
